@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """台股三大法人買賣超日報：抓 FinMind 全市場資料 → 產生 Excel → 用 Gmail 寄出
 環境變數（放 GitHub Secrets）：FINMIND_TOKEN、GMAIL_USER、GMAIL_APP_PASSWORD、MAIL_TO（多個收件人用逗號分隔）
-版本：2026-12-02（改 18:00 執行）
+版本：2026-12-02b（18:00 執行；寄信容錯）
 """
 import os, io, sys, time, smtplib, datetime as dt
 from email.message import EmailMessage
@@ -177,7 +177,12 @@ def main():
             + '<h4>近5日 三大法人同買（依合計金額）</h4>' + html_table(all3, cols)
             + '<p style="color:#888;font-size:12px">金額＝每日淨買賣股數×當日收盤價加總（估算）。外資＝外資及陸資＋外資自營商；自營商＝自行買賣＋避險。'
               '已排除 ETF／權證。完整名單（近1/3/5/10/20日）見附件 Excel。</p></div>')
-    user, pw = os.environ['GMAIL_USER'], os.environ['GMAIL_APP_PASSWORD']
+    import re as _re
+    user = os.environ.get('GMAIL_USER', '').strip()
+    # 應用程式密碼常被貼成「abcd efgh ijkl mnop」或夾帶全形空白／換行 → 全部去掉
+    pw = _re.sub(r'[\s\u3000]', '', os.environ.get('GMAIL_APP_PASSWORD', ''))
+    print(f'寄件帳號：{user[:2]}***{user[user.find("@"):] if "@" in user else "（不是 email 格式！）"}；'
+          f'應用程式密碼長度 {len(pw)}（應該是 16）、{"全是英文字母" if pw.isascii() and pw.isalpha() else "含非英文字母字元（可能貼錯）"}')
     to = [x.strip() for x in os.environ.get('MAIL_TO', user).split(',') if x.strip()]
     msg = EmailMessage()
     msg['Subject'] = f'台股三大法人買賣超日報 {dates[-1]}'
@@ -186,9 +191,27 @@ def main():
     msg.add_alternative(body, subtype='html')
     msg.add_attachment(xlsx, maintype='application', subtype='vnd.openxmlformats-officedocument.spreadsheetml.sheet',
                        filename=f'三大法人買賣超_{dates[-1]}.xlsx')
-    with smtplib.SMTP_SSL('smtp.gmail.com', 465) as s:
-        s.login(user, pw)
-        s.send_message(msg)
+    err = None
+    for mode in ('ssl465', 'tls587'):   # 465 失敗就改用 587＋STARTTLS
+        try:
+            if mode == 'ssl465':
+                srv = smtplib.SMTP_SSL('smtp.gmail.com', 465, timeout=60)
+            else:
+                srv = smtplib.SMTP('smtp.gmail.com', 587, timeout=60)
+                srv.ehlo(); srv.starttls(); srv.ehlo()
+            with srv:
+                srv.login(user, pw)
+                srv.send_message(msg)
+            err = None
+            break
+        except smtplib.SMTPAuthenticationError as ex:
+            err = f'Gmail 拒絕登入（{ex.smtp_code}）：帳號或應用程式密碼錯誤，或帳號沒開兩步驟驗證'
+            break
+        except Exception as ex:  # noqa
+            err = f'{mode} 失敗：{type(ex).__name__} {ex}'
+            print(err)
+    if err:
+        sys.exit('❌ 寄信失敗：' + err + '\n請檢查 Secrets：GMAIL_USER 是完整 Gmail 地址；GMAIL_APP_PASSWORD 是 16 個英文字母的「應用程式密碼」（不是 Gmail 登入密碼），重新產生一組再貼上')
     print(f'已寄出 {dates[-1]} 日報給 {len(to)} 位收件人')
 
 
