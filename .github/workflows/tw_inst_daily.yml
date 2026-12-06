@@ -1,7 +1,7 @@
 name: 台股三大法人日報
 on:
   schedule:
-    - cron: '0 10 * * 1-5'     # 台北時間 週一～週五 18:00（UTC 10:00）；GitHub 排程常會延遲 5～30 分鐘
+        - cron: '3 10 * * 1-5'     # 台灣時間 週一～週五 18:03
   workflow_dispatch:            # 可在 Actions 頁面手動按「Run workflow」測試
     inputs:
       force:
@@ -23,4 +23,4 @@ jobs:
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           MAIL_TO: ${{ secrets.MAIL_TO }}
-          FORCE_SEND: ${{ github.event.inputs.force }}
+          FORCE_SEND: ${{ github.event.inputs.force == '1' && '1' || '' }}
