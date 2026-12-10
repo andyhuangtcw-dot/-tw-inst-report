@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """台股三大法人買賣超＋融資日報：抓 FinMind 全市場資料 → 產生 Excel → 用 Gmail 寄出
 環境變數（放 GitHub Secrets）：FINMIND_TOKEN、GMAIL_USER、GMAIL_APP_PASSWORD、MAIL_TO（多個收件人用逗號分隔）
-版本：2026-12-04b（修正：期間漲跌用前一交易日收盤、無成交沿用最近收盤、排除已下市、三大同買與連買需 ≥1 張）
+版本：2026-12-10b（外資成本改近 1 年＋60 日；範圍＝觀察名單＋各期間三大法人買超前 10 名）／2026-12-10（合併外資成本綜合排名）／2026-12-09（排程改一天三次、寄過即跳過）／2026-12-04b（修正：期間漲跌用前一交易日收盤、無成交沿用最近收盤、排除已下市、三大同買與連買需 ≥1 張）
 """
 import os, io, sys, time, smtplib, datetime as dt
 from email.message import EmailMessage
 import requests
 import pandas as pd
+import foreign_cost as fc
 
 API = 'https://api.finmindtrade.com/api/v4/data'
 PERIODS = (1, 3, 5, 10, 20)
@@ -199,10 +200,10 @@ def margin_sheet(MM, info):
     return out.sort_values('5日增減(張)', ascending=False)
 
 
-def html_table(df, cols):
+def html_table(df, cols, neutral_extra=()):
     th = ''.join(f'<th style="padding:4px 8px;border-bottom:1px solid #ccc;text-align:left">{c}</th>' for c in cols)
     trs = ''
-    neutral = ('代號', '收盤', '融資餘額(張)', '融資使用率%', '估計融資成本', '估計維持率%', '融資限額(張)', '融資餘額(億)')
+    neutral = ('代號', '收盤', '融資餘額(張)', '融資使用率%', '估計融資成本', '估計維持率%', '融資限額(張)', '融資餘額(億)') + tuple(neutral_extra)
     for _, r in df.iterrows():
         tds = ''
         for c in cols:
@@ -274,6 +275,17 @@ def main():
         pass
     aggs = {n: aggregate(D, dates, all_dates, n, info, MM, C, last_trade) for n in PERIODS}
     msheet = margin_sheet(MM, info)
+    # 外資成本綜合排名（觀察名單），失敗不影響日報
+    top = {}                                                             # 近 1/3/5/10/20 日三大法人買超金額前 10 名（去重、合併來源）
+    for n in PERIODS:
+        for _, r in to_sheet(aggs[n]).head(10).iterrows():
+            if r['三大合計(億)'] > 0:
+                top.setdefault(r['代號'], [r['名稱'], []])[1].append(f'{n}日')
+    extra = {k: (v[0], '買超前10（' + '/'.join(v[1]) + '）') for k, v in top.items()}
+    try:
+        fcdf, fc_err = fc.build(api, time.sleep, extra)
+    except Exception as e:  # noqa
+        fcdf, fc_err = pd.DataFrame(), [str(e)]
     # ── 摘要 ──
     summ = []
     for n in PERIODS:
@@ -292,6 +304,10 @@ def main():
             to_sheet(aggs[n]).to_excel(xw, sheet_name=f'近{n}日', index=False)
         if len(msheet):
             msheet.to_excel(xw, sheet_name='融資', index=False)
+        if len(fcdf):
+            fcdf.to_excel(xw, sheet_name='外資成本排名', index=False)
+            fc.rebound_table(fcdf).to_excel(xw, sheet_name='外資回補潛力', index=False)
+            pd.DataFrame({'說明': fc.NOTE + ([f'抓取失敗：{"；".join(fc_err)}'] if fc_err else [])}).to_excel(xw, sheet_name='外資成本說明', index=False)
         pd.DataFrame({'說明': [
             '融資餘額／增減：單位張；增減 = 最新餘額 − 期間第一天的前日餘額。',
             '融資使用率 = 融資餘額 ÷ 融資限額。越接近 100% 代表額度快用滿，交易所註記「@」表示已進入融資分配。',
@@ -304,6 +320,8 @@ def main():
             for col in ws.columns:
                 ws.column_dimensions[col[0].column_letter].width = 12
         xw.book['說明'].column_dimensions['A'].width = 120
+        if '外資成本說明' in xw.book.sheetnames:
+            xw.book['外資成本說明'].column_dimensions['A'].width = 120
     xlsx = buf.getvalue()
     # ── 郵件內文 ──
     s5 = to_sheet(aggs[5]); s1 = to_sheet(aggs[1])
@@ -331,6 +349,21 @@ def main():
                  + '<h4>估計維持率最低15（追繳／斷頭風險）</h4>' + html_table(mt.sort_values('估計維持率%').head(15), mcols))
     elif m_err:
         body += f'<p style="color:#c62828">融資資料抓取失敗：{m_err}</p>'
+    if len(fcdf):
+        fcols = ['排名', '代號', '名稱', '來源', '綜合分', '評等', '確認訊號', '收盤', '目標價(最低)', '距目標價%', f'{fc.ST_WIN}日外資成本', f'{fc.ST_WIN}日損益%',
+                 f'{fc.YEARS}年整體成本', '整體損益%', '5日淨買(張)']
+        body += ('<h3 style="margin-top:24px">外資成本 × 目標價｜綜合排名（觀察名單＋三大法人買超前10）</h3>'
+                 + html_table(fcdf, fcols, neutral_extra=('排名', '綜合分', '目標價(最低)', f'{fc.ST_WIN}日外資成本', f'{fc.YEARS}年整體成本'))
+                 + '<p style="color:#888;font-size:12px">綜合分：籌碼轉向35／估值25／短期成本壓力20／長期成本支撐20；非觀察名單沒有目標價，估值不計入、其餘三項重新加權。70+ 優先觀察、50–70 觀察。'
+                   f'{fc.YEARS}年整體成本以外資實際持股錨定；{fc.ST_WIN}日外資成本空白＝近期部位已出清。細項見附件「外資成本排名」。</p>'
+                 + (f'<p style="color:#c62828;font-size:12px">外資成本抓取失敗：{"；".join(fc_err)}</p>' if fc_err else ''))
+        rb = fc.rebound_table(fcdf)
+        rcols = ['排名', '代號', '名稱', '回補潛力', '評等', '確認訊號', '賣壓衰竭', '持股降幅', '估值折價', '套牢壓力', '空單回補', '連買(+)/連賣(-)', '5日淨買(張)', '距60日買進均價%', '借券5日變化%']
+        body += ('<h3 style="margin-top:24px">外資回補潛力排行（前 15）</h3>'
+                 + html_table(rb.head(15), rcols, neutral_extra=('排名', '回補潛力', '賣壓衰竭', '持股降幅', '估值折價', '套牢壓力', '空單回補'))
+                 + '<p style="color:#888;font-size:12px">五項各 0–20 分換算 100 分；確認訊號（連 3 日以上買超、買超放大、借券下降、持股回升）出現 2 個以上，才代表回補可能已開始。完整名單見附件「外資回補潛力」。</p>')
+    elif fc_err:
+        body += f'<p style="color:#c62828">外資成本排名抓取失敗：{"；".join(fc_err[:5])}</p>'
     body += ('<p style="color:#888;font-size:12px">金額＝每日淨買賣股數×當日收盤價加總（估算；無成交日沿用前一收盤）。三大同買、連買天數皆以買超 ≥1 張計。外資＝外資及陸資＋外資自營商；自營商＝自行買賣＋避險。'
              f'估計維持率＝收盤÷（近{MARGIN_DAYS}日推估融資成本×{MARGIN_RATIO:.0%}），交易所不公布個股維持率，券商實際以整戶計算，僅供參考。'
              '已排除 ETF／權證。完整名單見附件 Excel（近1/3/5/10/20日、融資）。</p></div>')
@@ -349,6 +382,7 @@ def main():
     with smtplib.SMTP_SSL('smtp.gmail.com', 465) as s:
         s.login(user, pw)
         s.send_message(msg)
+    open('sent.flag', 'w').write(dates[-1])                              # 給 workflow 記錄「今天已寄」，之後的排程就跳過
     print(f'已寄出 {dates[-1]} 日報給 {len(to)} 位收件人')
 
 
