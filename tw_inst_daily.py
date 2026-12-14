@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """台股三大法人買賣超＋融資日報：抓 FinMind 全市場資料 → 產生 Excel → 用 Gmail 寄出
 環境變數（放 GitHub Secrets）：FINMIND_TOKEN、GMAIL_USER、GMAIL_APP_PASSWORD、MAIL_TO（多個收件人用逗號分隔）
-版本：2026-12-11（失敗寄通知信、額度用完自動等待、開頭印出 FinMind 帳號狀態）／2026-12-10b（外資成本改近 1 年＋60 日；範圍＝觀察名單＋各期間三大法人買超前 10 名）／2026-12-10（合併外資成本綜合排名）／2026-12-09（排程改一天三次、寄過即跳過）／2026-12-04b（修正：期間漲跌用前一交易日收盤、無成交沿用最近收盤、排除已下市、三大同買與連買需 ≥1 張）
+版本：2026-12-14（修正：法人與融資資料都到齊才寄；排程改 21:07／21:47／22:37）／2026-12-10b（外資成本改近 1 年＋60 日；範圍＝觀察名單＋各期間三大法人買超前 10 名）／2026-12-10（合併外資成本綜合排名）／2026-12-09（排程改一天三次、寄過即跳過）／2026-12-04b（修正：期間漲跌用前一交易日收盤、無成交沿用最近收盤、排除已下市、三大同買與連買需 ≥1 張）
 """
 import os, io, sys, time, smtplib, datetime as dt
 from email.message import EmailMessage
@@ -19,60 +19,20 @@ TOKEN = os.environ.get('FINMIND_TOKEN', '').strip()
 TW = dt.timezone(dt.timedelta(hours=8))
 
 
-def api(params, tries=3, quota_wait_min=70):
-    """2026-12-11：額度用完（402）會等額度恢復再繼續（最多 70 分鐘），不再 9 秒內就放棄；錯誤訊息保留 FinMind 原文"""
+def api(params, tries=3):
     params = dict(params, token=TOKEN)
-    last, waited, i = None, 0, 0
-    while i < tries:
+    last = None
+    for i in range(tries):
         try:
             r = requests.get(API, params=params, timeout=60)
-            try:
-                j = r.json()
-            except Exception:  # noqa
-                j = {}
+            j = r.json()
             if j.get('status') == 200 or isinstance(j.get('data'), list):
                 return j.get('data') or []
-            msg = str(j.get('msg') or f'HTTP {r.status_code}')
-            if (r.status_code == 402 or j.get('status') == 402 or 'upper limit' in msg.lower()) and waited < quota_wait_min * 60:
-                print(f'⏳ FinMind 額度用完（{msg}），60 秒後重試（已等 {waited // 60} 分）', flush=True)
-                time.sleep(60)
-                waited += 60
-                continue                                                 # 等額度不算重試次數
-            last = RuntimeError(f"FinMind {params.get('dataset')}：{msg}（HTTP {r.status_code}）")
+            last = RuntimeError(j.get('msg') or f'HTTP {r.status_code}')
         except Exception as e:  # noqa
             last = e
-        i += 1
-        time.sleep(3 * i)
+        time.sleep(3 * (i + 1))
     raise last
-
-
-def finmind_user_info():
-    """FinMind 帳號狀態（等級、每小時上限、這小時已用）；失敗回傳錯誤文字"""
-    try:
-        j = requests.get('https://api.web.finmindtrade.com/v2/user_info', params={'token': TOKEN}, timeout=30).json()
-        keep = {k: j.get(k) for k in ('status', 'msg', 'level', 'level_title', 'api_request_limit', 'api_request_limit_hour', 'user_count') if k in j}
-        return '、'.join(f'{k}={v}' for k, v in keep.items()) or str(j)[:200]
-    except Exception as e:  # noqa
-        return f'查詢失敗：{e}'
-
-
-def send_fail_mail(err):
-    """2026-12-11：日報跑失敗也寄一封通知（以前失敗就沒信，只能去 Actions 看）"""
-    try:
-        user, pw = os.environ['GMAIL_USER'], os.environ['GMAIL_APP_PASSWORD']
-        to = [x.strip() for x in os.environ.get('MAIL_TO', user).split(',') if x.strip()]
-        msg = EmailMessage()
-        msg['Subject'] = f'❌ 台股三大法人日報失敗 {dt.datetime.now(TW):%Y-%m-%d %H:%M}'
-        msg['From'], msg['To'] = user, ', '.join(to)
-        msg.set_content(f'錯誤：{err}\n\nFinMind 帳號狀態：{finmind_user_info()}\n\n'
-                        '常見原因：FinMind Token 過期或換過（更新 GitHub Secrets 的 FINMIND_TOKEN）、贊助方案到期（全市場一次抓的資料集需要贊助等級）、'
-                        '這小時額度被其他程式用完、FinMind 主機維護。詳細紀錄見 GitHub → Actions。')
-        with smtplib.SMTP_SSL('smtp.gmail.com', 465) as s:
-            s.login(user, pw)
-            s.send_message(msg)
-        print('已寄出失敗通知')
-    except Exception as e:  # noqa
-        print('失敗通知也寄不出去：', e)
 
 
 def trading_dates(n=20):
@@ -265,24 +225,28 @@ def html_table(df, cols, neutral_extra=()):
 def main():
     if not TOKEN:
         sys.exit('缺少 FINMIND_TOKEN')
-    print('FinMind 帳號狀態：', finmind_user_info(), flush=True)
     today = dt.datetime.now(TW).date().isoformat()
     n_all = max(max(PERIODS), MARGIN_DAYS)
-    # 18:00 執行時法人資料通常已公布；萬一還沒有就等 15 分鐘再試（最多 2 次）
+    # FinMind 更新時間：股價 17:30、三大法人 20:00、融資／外資持股／借券 21:00（實際以 API 為準）
+    # 三項當天資料都到齊才寄；沒到齊就等 15 分鐘再試（最多 2 次），仍未到齊就結束、交給下一次排程
+    force = bool(os.environ.get('FORCE_SEND'))
+    if not force and dt.datetime.now(TW).weekday() >= 5:
+        print('週末，不寄送'); return
     for attempt in range(3):
         all_dates = trading_dates(n_all)
-        inst_last = load('TaiwanStockInstitutionalInvestorsBuySell', all_dates[-1])
-        if inst_last and all_dates[-1] == today:
+        last = all_dates[-1]
+        inst_n = len(load('TaiwanStockInstitutionalInvestorsBuySell', last))
+        mg_n = len(load('TaiwanStockMarginPurchaseShortSale', last))
+        ready = last == today and inst_n > 0 and mg_n > 0
+        print(f'[檢查 {attempt + 1}/3] 最新交易日 {last}｜法人 {inst_n} 筆｜融資 {mg_n} 筆｜{"已到齊" if ready else "未到齊"}')
+        if ready or force:
             break
-        if os.environ.get('FORCE_SEND'):
-            break
-        if dt.datetime.now(TW).weekday() >= 5:
-            print('週末，不寄送'); return
-        print(f'{today} 的資料還沒好（最新 {all_dates[-1]}，法人 {len(inst_last)} 筆），15 分鐘後重試')
+        if last != today and inst_n > 0 and dt.datetime.now(TW).hour >= 18:
+            print(f'今天 {today} 不是交易日（最新交易日 {last}），不寄送'); return
         if attempt < 2:
             time.sleep(900)
-    if all_dates[-1] != today and not os.environ.get('FORCE_SEND'):
-        print(f'今天 {today} 不是交易日或資料到現在還沒公布，不寄送（手動執行時設 FORCE_SEND=1 可寄最新交易日）'); return
+    else:
+        print(f'{today} 的法人或融資資料到現在還沒公布，不寄送；下一次排程會再試（手動執行設 force=1 可寄最新交易日）'); return
     dates = all_dates[-max(PERIODS):]
     info_rows = api({'dataset': 'TaiwanStockInfo'})
     info = pd.DataFrame(info_rows).drop_duplicates('stock_id').set_index('stock_id')
@@ -428,11 +392,4 @@ def main():
 
 
 if __name__ == '__main__':
-    try:
-        main()
-    except Exception as _e:  # noqa
-        import traceback
-        traceback.print_exc()
-        if not os.environ.get('DRY_RUN'):
-            send_fail_mail(f'{type(_e).__name__}: {_e}')
-        sys.exit(1)
+    main()
