@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """台股三大法人買賣超＋融資日報：抓 FinMind 全市場資料 → 產生 Excel → 用 Gmail 寄出
 環境變數（放 GitHub Secrets）：FINMIND_TOKEN、GMAIL_USER、GMAIL_APP_PASSWORD、MAIL_TO（多個收件人用逗號分隔）
-版本：2026-12-14（修正：法人與融資資料都到齊才寄；排程改 21:07／21:47／22:37）／2026-12-10b（外資成本改近 1 年＋60 日；範圍＝觀察名單＋各期間三大法人買超前 10 名）／2026-12-10（合併外資成本綜合排名）／2026-12-09（排程改一天三次、寄過即跳過）／2026-12-04b（修正：期間漲跌用前一交易日收盤、無成交沿用最近收盤、排除已下市、三大同買與連買需 ≥1 張）
+版本：2026-12-15（新增融資買進／賣出、融券增減、散戶淨買賣與成交占比）／2026-12-14（修正：法人與融資資料都到齊才寄；排程改 21:07／21:47／22:37）／2026-12-10b（外資成本改近 1 年＋60 日；範圍＝觀察名單＋各期間三大法人買超前 10 名）／2026-12-10（合併外資成本綜合排名）／2026-12-09（排程改一天三次、寄過即跳過）／2026-12-04b（修正：期間漲跌用前一交易日收盤、無成交沿用最近收盤、排除已下市、三大同買與連買需 ≥1 張）
 """
 import os, io, sys, time, smtplib, datetime as dt
 from email.message import EmailMessage
@@ -49,14 +49,15 @@ def build_day(inst, px, date):
     rows = {}
     for r in inst:
         nm, net = str(r.get('name', '')), (r.get('buy') or 0) - (r.get('sell') or 0)
-        a = rows.setdefault(r['stock_id'], [0.0, 0.0, 0.0])
+        a = rows.setdefault(r['stock_id'], [0.0, 0.0, 0.0, 0.0, 0.0])
+        a[3] += r.get('buy') or 0; a[4] += r.get('sell') or 0           # 法人買進、賣出總股數（算散戶成交占比用）
         if 'Foreign' in nm or '外資' in nm:
             a[0] += net
         elif 'Investment_Trust' in nm or '投信' in nm:
             a[1] += net
         elif 'Dealer' in nm or '自營' in nm:
             a[2] += net
-    df = pd.DataFrame([(k, *v) for k, v in rows.items()], columns=['id', 'f', 't', 'd'])
+    df = pd.DataFrame([(k, *v) for k, v in rows.items()], columns=['id', 'f', 't', 'd', 'ib', 'is'])
     p = px_frame(px)
     if len(p):
         df = df.merge(p[['id', 'close', 'vol']], on='id', how='left')
@@ -83,13 +84,13 @@ def margin_frame(rows, date):
         return pd.DataFrame()
     m = m.rename(columns={'stock_id': 'id', 'MarginPurchaseBuy': 'buy', 'MarginPurchaseSell': 'sell', 'MarginPurchaseCashRepayment': 'repay',
                           'MarginPurchaseYesterdayBalance': 'ybal', 'MarginPurchaseTodayBalance': 'bal', 'MarginPurchaseLimit': 'limit',
-                          'ShortSaleTodayBalance': 'sbal', 'Note': 'note'})
-    for c in ('buy', 'sell', 'repay', 'ybal', 'bal', 'limit', 'sbal'):
-        m[c] = pd.to_numeric(m.get(c), errors='coerce').fillna(0)
+                          'ShortSaleTodayBalance': 'sbal', 'ShortSaleYesterdayBalance': 'ysbal', 'Note': 'note'})
+    for c in ('buy', 'sell', 'repay', 'ybal', 'bal', 'limit', 'sbal', 'ysbal'):
+        m[c] = pd.to_numeric(m[c], errors='coerce').fillna(0) if c in m else (float('nan') if c == 'ysbal' else 0.0)
     if 'note' not in m:
         m['note'] = ''
     m['date'] = date
-    return m[['id', 'date', 'buy', 'sell', 'repay', 'ybal', 'bal', 'limit', 'sbal', 'note']]
+    return m[['id', 'date', 'buy', 'sell', 'repay', 'ybal', 'bal', 'limit', 'sbal', 'ysbal', 'note']]
 
 
 def margin_metrics(M, P, dates):
@@ -114,12 +115,16 @@ def margin_metrics(M, P, dates):
                'm_cost': cost if last.bal > 0 else float('nan'),
                'm_maint': last.close / (cost * MARGIN_RATIO) * 100 if last.bal > 0 and cost else float('nan'),
                's_bal': last.sbal, 'sm_ratio': last.sbal / last.bal * 100 if last.bal > 0 else float('nan'), 'm_note': str(last.note or '').strip()}
-        bymd = dict(zip(g.date, g.ybal))
+        bymd = dict(zip(g.date, g.ybal)); bysd = dict(zip(g.date, g.ysbal))
         for n in PERIODS:
             d0 = dates[-n] if n <= len(dates) else dates[0]
-            yb = bymd.get(d0)
+            yb, ysb = bymd.get(d0), bysd.get(d0)
+            w = g[g.date >= d0]
             row[f'm_chg{n}'] = last.bal - yb if yb is not None else float('nan')
             row[f'm_chg{n}_pct'] = (last.bal / yb - 1) * 100 if yb else float('nan')
+            row[f'm_buy{n}'] = w.buy.sum()                                # 融資買進（張）
+            row[f'm_sell{n}'] = w.sell.sum() + w.repay.sum()              # 融資賣出＋現金償還（張）
+            row[f's_chg{n}'] = last.sbal - ysb if ysb is not None else float('nan')   # 融券增減（張）
         out.append(row)
     R = pd.DataFrame(out).set_index('id')
     R['m_risk'] = pd.cut(R.m_maint, [-1, CALL_LINE, 140, 160, 1e9], labels=['已破追繳線', '接近追繳', '偏低', '']).astype(str).replace('nan', '')
@@ -133,7 +138,7 @@ def aggregate(D, dates, all_dates, n, info, MM, C, last_trade):
     x = x.merge(C.stack().rename('close').reset_index(), on=['id', 'date'], how='left')
     for k in ('f', 't', 'd'):
         x[k + '_amt'] = x[k] * x.close
-    g = x.groupby('id').agg(f=('f', 'sum'), t=('t', 'sum'), d=('d', 'sum'), f_amt=('f_amt', 'sum'), t_amt=('t_amt', 'sum'),
+    g = x.groupby('id').agg(f=('f', 'sum'), t=('t', 'sum'), d=('d', 'sum'), ib=('ib', 'sum'), is_=('is', 'sum'), f_amt=('f_amt', 'sum'), t_amt=('t_amt', 'sum'),
                             d_amt=('d_amt', 'sum'), vol=('vol', 'sum'))
     i0 = all_dates.index(ds[0])                                          # 期間漲跌 = 最新收盤 ÷ 期間前一交易日收盤 − 1
     last = C[dates[-1]].reindex(g.index)
@@ -143,6 +148,10 @@ def aggregate(D, dates, all_dates, n, info, MM, C, last_trade):
     lt = last_trade.reindex(g.index)
     g['px_note'] = lt.map(lambda v: '' if v == dates[-1] else ('近期無成交' if pd.isna(v) else f'最後成交 {v[5:]}'))
     g['tot'] = g.f + g.t + g.d
+    # 散戶（非法人，含主力、中實戶與融資戶）：每筆成交一買一賣，法人淨買多少，非法人就淨賣多少
+    g['retail'] = -g.tot
+    g['retail_amt'] = -(x.assign(a=(x.f + x.t + x.d) * x.close).groupby('id').a.sum())
+    g['retail_share'] = (1 - (g.ib + g.is_) / (2 * g.vol)) * 100        # 非法人成交占比 =（買＋賣中非法人的部分）÷（成交量×2）
     g['tot_amt'] = g.f_amt + g.t_amt + g.d_amt
     g['pct_vol'] = g.tot / g.vol * 100
     # 連買天數（外資、投信）
@@ -152,9 +161,10 @@ def aggregate(D, dates, all_dates, n, info, MM, C, last_trade):
         g[col] = m.cumprod(axis=1).sum(axis=1).reindex(g.index).fillna(0).astype(int)
     # 融資
     if len(MM):
-        g = g.join(MM[['m_bal', 'm_use', 'm_cost', 'm_maint', 'm_risk', f'm_chg{n}', f'm_chg{n}_pct']].rename(columns={f'm_chg{n}': 'm_chg', f'm_chg{n}_pct': 'm_chg_pct'}), how='left')
+        g = g.join(MM[['m_bal', 'm_use', 'm_cost', 'm_maint', 'm_risk', f'm_chg{n}', f'm_chg{n}_pct', f'm_buy{n}', f'm_sell{n}', f's_chg{n}']].rename(
+            columns={f'm_chg{n}': 'm_chg', f'm_chg{n}_pct': 'm_chg_pct', f'm_buy{n}': 'm_buy', f'm_sell{n}': 'm_sell', f's_chg{n}': 's_chg'}), how='left')
     else:
-        for c in ('m_bal', 'm_use', 'm_cost', 'm_maint', 'm_risk', 'm_chg', 'm_chg_pct'):
+        for c in ('m_bal', 'm_use', 'm_cost', 'm_maint', 'm_risk', 'm_chg', 'm_chg_pct', 'm_buy', 'm_sell', 's_chg'):
             g[c] = float('nan') if c != 'm_risk' else ''
     g = g.join(info, how='left').reset_index()
     g = g[~g.id.str.match(r'^0') & (g.id.str.len() == 4)]          # 排除 ETF／權證／特別股
@@ -174,7 +184,10 @@ def to_sheet(g):
         '外資(張)': (g.f / 1000).round(0), '投信(張)': (g.t / 1000).round(0), '自營商(張)': (g.d / 1000).round(0), '三大合計(張)': (g.tot / 1000).round(0),
         '合計佔成交量%': g.pct_vol.round(2), '外資連買天數': g.f_streak, '投信連買天數': g.t_streak,
         '三大同買': all3(g).map({True: '是', False: ''}), '收盤備註': g.px_note,
-        '融資餘額(張)': g.m_bal.round(0), '融資增減(張)': g.m_chg.round(0), '融資增減%': g.m_chg_pct.round(2),
+        '融資買進(張)': g.m_buy.round(0), '融資賣出(張)': g.m_sell.round(0), '融資增減(張)': g.m_chg.round(0), '融券增減(張)': g.s_chg.round(0),
+        '散戶淨買賣(張)': (g.retail / 1000).round(0), '散戶淨買賣(億)': (g.retail_amt / 1e8).round(2),
+        '散戶現股淨買賣(估,張)': (g.retail / 1000 - g.m_chg.fillna(0)).round(0), '散戶成交占比%': g.retail_share.round(1),
+        '融資餘額(張)': g.m_bal.round(0), '融資增減%': g.m_chg_pct.round(2),
         '融資使用率%': g.m_use.round(2), '估計融資成本': g.m_cost.round(2), '估計維持率%': g.m_maint.round(1), '維持率警示': g.m_risk.fillna('')})
     return out.sort_values('三大合計(億)', ascending=False)
 
@@ -319,7 +332,11 @@ def main():
             f'估計融資成本：近 {MARGIN_DAYS} 個交易日，期初餘額以第一天均價計，之後融資買進按當日均價（成交金額÷成交股數）加權攤入，賣出與現償只扣張數。',
             f'估計維持率 = 收盤 ÷（估計融資成本 × 融資成數 {MARGIN_RATIO:.0%}）。交易所不公布個股維持率，券商實際看的是「整戶」維持率，本欄僅為個股層級推估。',
             f'警示：低於 {CALL_LINE}%「已破追繳線」（2026/11/24 起追繳線由 130% 降為 {CALL_LINE}%）、低於 140%「接近追繳」、低於 160%「偏低」。',
-            '個股若被調降融資成數、或期初餘額成本與第一天均價差很多，推估值會有誤差。']}).to_excel(xw, sheet_name='說明', index=False)
+            '個股若被調降融資成數、或期初餘額成本與第一天均價差很多，推估值會有誤差。',
+            '融資買進／賣出：期間加總（張）；融資賣出含現金償還。融券增減＝最新融券餘額−期間第一天的前日餘額。',
+            '散戶淨買賣＝−三大法人合計買賣超。每筆成交一買一賣，法人淨買多少、非法人就淨賣多少，所以這裡的「散戶」是所有非法人（含主力、中實戶、融資戶），不是只有小額投資人。',
+            '散戶現股淨買賣（估）＝散戶淨買賣−融資增減，粗估不靠融資的現股買賣；融資增減含現償，僅供參考。',
+            '散戶成交占比＝1−（法人買進＋賣出）÷（成交量×2），代表成交中非法人的比重；越高代表籌碼越散、越由散戶主導。']}).to_excel(xw, sheet_name='說明', index=False)
         for ws in xw.book.worksheets:
             ws.freeze_panes = 'C2'
             for col in ws.columns:
@@ -330,7 +347,7 @@ def main():
     xlsx = buf.getvalue()
     # ── 郵件內文 ──
     s5 = to_sheet(aggs[5]); s1 = to_sheet(aggs[1])
-    cols = ['代號', '名稱', '產業', '期間漲跌%', '外資(億)', '投信(億)', '自營商(億)', '三大合計(億)', '外資連買天數', '投信連買天數', '融資增減(張)']
+    cols = ['代號', '名稱', '產業', '期間漲跌%', '外資(億)', '投信(億)', '自營商(億)', '三大合計(億)', '散戶淨買賣(億)', '融資增減(張)', '融券增減(張)', '外資連買天數', '投信連買天數']
     both3 = s5[s5['三大同買'] == '是'].head(15)
     body = (f'<div style="font-family:Arial,\'Microsoft JhengHei\',sans-serif">'
             f'<h3>台股三大法人買賣超＋融資日報｜{dates[-1]}</h3>'
@@ -369,7 +386,7 @@ def main():
                  + '<p style="color:#888;font-size:12px">五項各 0–20 分換算 100 分；確認訊號（連 3 日以上買超、買超放大、借券下降、持股回升）出現 2 個以上，才代表回補可能已開始。完整名單見附件「外資回補潛力」。</p>')
     elif fc_err:
         body += f'<p style="color:#c62828">外資成本排名抓取失敗：{"；".join(fc_err[:5])}</p>'
-    body += ('<p style="color:#888;font-size:12px">金額＝每日淨買賣股數×當日收盤價加總（估算；無成交日沿用前一收盤）。三大同買、連買天數皆以買超 ≥1 張計。外資＝外資及陸資＋外資自營商；自營商＝自行買賣＋避險。'
+    body += ('<p style="color:#888;font-size:12px">散戶＝非法人（含主力、中實戶、融資戶），淨買賣＝−三大法人合計；散戶現股淨買賣（估）＝散戶淨買賣−融資增減。金額＝每日淨買賣股數×當日收盤價加總（估算；無成交日沿用前一收盤）。三大同買、連買天數皆以買超 ≥1 張計。外資＝外資及陸資＋外資自營商；自營商＝自行買賣＋避險。'
              f'估計維持率＝收盤÷（近{MARGIN_DAYS}日推估融資成本×{MARGIN_RATIO:.0%}），交易所不公布個股維持率，券商實際以整戶計算，僅供參考。'
              '已排除 ETF／權證。完整名單見附件 Excel（近1/3/5/10/20日、融資）。</p></div>')
     user, pw = os.environ['GMAIL_USER'], os.environ['GMAIL_APP_PASSWORD']
